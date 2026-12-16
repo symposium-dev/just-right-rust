@@ -32,6 +32,15 @@ changed() {
   [ -n "$(find "$root" -name target -prune -o -name '*.rs' -newer "$ref" -print 2>/dev/null | head -n 1)" ]
 }
 
+# Content, not mtime: a build script that writes into the tree touches files on every run, so
+# "newer than the run" would always hold and the loop below would never end.
+fingerprint() {
+  {
+    git diff --no-color --no-ext-diff --no-textconv HEAD -- '*.rs'
+    git -c core.quotepath=off ls-files --others --exclude-standard -- '*.rs' | while IFS= read -r path; do cat "$path"; done
+  } 2>/dev/null | cksum
+}
+
 run_clippy() {
   conf="$root/clippy.toml"
   [ -e "$conf" ] || [ ! -e "$root/.clippy.toml" ] || conf="$root/.clippy.toml"
@@ -49,10 +58,16 @@ start() {
   fi
   (
     cd "$root" || exit 0
-    while changed; do
+    # Edits made during a run get one more round, which keeps the findings on the latest lines; the
+    # cap ends it when every build changes the tree.
+    rounds=0
+    while :; do
       touch "$started"
+      before=$(fingerprint)
       run_clippy > "$out.tmp" 2>&1
       mv "$out.tmp" "$out"
+      rounds=$((rounds + 1))
+      [ "$(fingerprint)" != "$before" ] && [ "$rounds" -lt 3 ] || break
     done
     rm -rf "$lock"
   ) </dev/null >/dev/null 2>&1 &

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks the hooks against small throwaway repositories. Usage: sh hooks/test.sh [shell]
-SH="${1:-sh}"; H=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; export XDG_STATE_HOME="$T/state"
+SH="${1:-sh}"; H=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); trap 'pkill -f "$H/clippy.sh"; rm -rf "$T"' EXIT; export XDG_STATE_HOME="$T/state"
 failed=0
 start() { (cd "$1" && printf '{"SessionStart":{"session_id":"%s","cwd":"x"}}' "$2" | $SH "$H/session-start.sh" >/dev/null); }
 stop() { (cd "$1" && printf '{"Stop":{"session_id":"%s","cwd":"x"}}' "$2" | $SH "$H/stop.sh" 2>"$T/err"; echo $? >"$T/code"); }
@@ -80,6 +80,21 @@ if cargo clippy --version >/dev/null 2>&1; then
   expect 2 1 "indexing may panic" "S a lint the project does not set is reported"
   expect 2 1 "disallowed" "S the project's clippy.toml still applies"
   expect 2 0 "unwrap" "S unwrap in a test is not reported"
+
+  # build.rs counts its runs in `runs` and writes src/gen.rs from the Rust expression $2; $3 is the committed gen.rs.
+  generator() {
+    crate "$1"; printf 'fn main() {\n    let runs = std::fs::read_to_string("runs").unwrap_or_default() + "run\\n";\n    std::fs::write("runs", &runs).unwrap();\n    std::fs::write("src/gen.rs", %s).unwrap();\n}\n' "$2" > "$1/build.rs"
+    printf "$3" > "$1/src/gen.rs"; (cd "$1" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm gen)
+  }
+  locks() { ls -d "$XDG_STATE_HOME"/just-right-rust/*.clippy.lock 2>/dev/null | wc -l | tr -d ' '; }
+
+  generator "$T/v" '"pub const X: u8 = 1;\n"' 'pub const X: u8 = 1;\n'; start "$T/v" V; sleep 1; printf 'pub fn v() {}\n' >> "$T/v/src/lib.rs"
+  post "$T/v" V; settle; locks > "$T/err"; expect 0 1 "^0$" "V a build that rewrites a file with the same content: the run ends"
+  wc -l < "$T/v/runs" | tr -d ' ' > "$T/err"; expect 0 1 "^1$" "V after one round"
+
+  generator "$T/w" 'runs.len().to_string()' ''; start "$T/w" W; sleep 1; printf 'pub fn w() {}\n' >> "$T/w/src/lib.rs"
+  post "$T/w" W; settle; locks > "$T/err"; expect 0 1 "^0$" "W a build that changes a file on every run: the run ends"
+  wc -l < "$T/w/runs" | tr -d ' ' > "$T/err"; expect 0 1 "^3$" "W after three rounds"
 
   lints="$H/../lints"; . "$lints/lints.sh"; echo 0 > "$T/code"
   jrr_lints | grep -vc '= "warn"$' > "$T/err"; expect 0 1 "^0$" "U every lint in the list is a warning"
